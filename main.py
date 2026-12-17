@@ -1,69 +1,75 @@
 #!/usr/bin/env python3
-"""Polar Night SOL — defensive hourly rotation bot.
+"""Breadth-Gated Washout Rotation III — hourly Solana rotation bot.
 
-Speaks agent-fun/bars-replay/v1 over stdin/stdout as JSON lines:
-a ``hello`` message describing capital and symbols, then ``batch``
-messages carrying new hourly bars plus the account snapshot; each
-batch gets one ``reply`` with a list of orders.  Orders chosen on a
-bar fill at the next bar's open, and cash from sells in a reply is
-not available to fund buys in that same reply, so buys are sized
-against cash actually on hand.
+Protocol: agent-fun/bars-replay/v1, JSON lines on stdin/stdout.  A
+``hello`` line describes capital and the symbol universe; each
+``batch`` line carries fresh hourly bars plus the account snapshot
+and is answered with one ``reply`` holding the orders.  Orders fill
+at the next bar's open, and proceeds from sells inside a reply cannot
+fund buys in that same reply, so buys are sized against cash on hand.
 
-Strategy, in one paragraph: every six tradable hours the universe is
-ranked by a blend of 6h and 24h momentum plus a "washout" bonus for
-names sitting well below their 36h high (capitulated but no longer
-falling).  The top three names scoring above +0.8% are held, weighted
-inversely to 24h realised volatility, each capped at 24% of equity
-(just under the 25% harness cap) with the calmest name allowed at
-most twice the weight of the wildest.  Total exposure is 90% of
-equity when at least half the universe trades above its close from
-12h ago, otherwise a 45% cash brake keeps half the book in cash
-through a falling tape.  A 4% trailing stop from the highest close
-since entry is checked on every bar.  If the gate has kept trading
-below eight orders by bar 48, it is dropped so the minimum-trade
-guardrail is still met.
+Strategy: every six tradable hours, rank the universe by a score
+blending 6h momentum (weight 0.5), 24h momentum (0.3), and a washout
+term (0.6) measuring how far the last close sits below the 36h high —
+capitulated names that have stopped falling score well.  Hold up to
+three names scoring above +0.7%, weighted inversely to 24h realised
+volatility with the calmest name capped at twice the wildest name's
+weight and no name above 24% of equity (just under the 25% harness
+cap).  Gross exposure is 90% of equity while at least half the
+universe closes above its close from 12h ago; below that breadth the
+book brakes to 45% and keeps the rest in cash.  A 4.5% trailing stop
+from the highest close since entry is checked on every bar, ahead of
+any rebalance.  If the score gate has kept total orders under eight
+by tradable bar 48, the gate is dropped and the best available names
+are taken so the minimum-trade guardrail is still met.
 
-Parameters are deliberately round: scoring happens on 72 fresh hours
-after the deadline, so drawdown control and robustness beat any
-dev-window optimum.  Fully deterministic — no clock, environment,
-randomness, files, or network.
+Rebalances trim a holding only when its target falls under 70% of
+its current value, and top up only when the target exceeds 130% of
+current value plus the minimum order, which keeps turnover (and
+fees) down.  Parameters are round numbers on purpose: scoring runs
+on 72 fresh hours after the deadline, so robustness and drawdown
+control beat any dev-window optimum.  Fully deterministic — no
+clock, environment, randomness, files, or network.
 """
 
 import json
 import math
 import sys
 
-REBALANCE_EVERY = 6        # tradable bars between rebalances
-TOP_K = 3                  # maximum names held
-SCORE_GATE = 0.007         # minimum score to be eligible
-MAX_WEIGHT = 0.24          # per-name cap, fraction of equity
-GROSS_STRONG = 0.90        # exposure when breadth is healthy
-GROSS_WEAK = 0.45          # exposure under the cash brake
-TRAIL_STOP = 0.045         # trailing stop distance from peak close
+REBALANCE_PERIOD = 6       # tradable bars between rebalances
+MAX_NAMES = 3              # most names held at once
+SCORE_THRESHOLD = 0.007    # minimum score to be eligible
+NAME_CAP = 0.24            # per-name ceiling, fraction of equity
+EXPOSURE_STRONG = 0.90     # gross exposure, healthy breadth
+EXPOSURE_WEAK = 0.45       # gross exposure under the cash brake
+BREADTH_CUTOFF = 0.5       # fraction above 12h-ago close for "strong"
+TRAIL_DISTANCE = 0.045     # trailing stop below peak close
 SLIPPAGE_BPS = 800
 MIN_ORDER_USDC = 5.0
-MAX_ORDERS_PER_REPLY = 16
+ORDERS_PER_REPLY_CAP = 16
+GATE_DROP_BAR = 48         # drop the score gate from this tradable bar
+GATE_DROP_ORDERS = 8       # ...if fewer than this many orders were sent
 
 
-class PolarNight:
-    """Stateful bot: price history, account snapshot, stop peaks."""
+class RotationBot:
+    """Bot state: close history per symbol, account snapshot, stop peaks."""
 
     def __init__(self, hello):
         capital = hello["capital"]
         self.quote_scale = int(capital["quote_scale"])
         self.symbols = {entry["symbol"]: entry for entry in hello["symbols"]}
-        self.warmup = int(hello.get("warmup_bars") or 0)
+        self.warmup_bars = int(hello.get("warmup_bars") or 0)
         self.closes = {symbol: [] for symbol in self.symbols}
         self.cash = int(capital["quote_units"])
         self.equity = self.cash
-        self.positions = {}
-        self.peak_close = {}
+        self.holdings = {}
+        self.stop_peaks = {}
         self.orders_sent = 0
-        self.order_counter = 0
+        self._next_client_id = 0
 
-    # -- bookkeeping -------------------------------------------------
+    # -- state updates ------------------------------------------------
 
-    def ingest(self, batch):
+    def absorb(self, batch):
         for bar in batch.get("bars", []):
             history = self.closes.get(bar.get("symbol"))
             if history is None:
@@ -75,102 +81,91 @@ class PolarNight:
         account = batch.get("account", {})
         self.cash = int(account.get("cash_quote_units", self.cash))
         self.equity = int(account.get("equity_quote_units", self.equity))
-        self.positions = {
+        self.holdings = {
             pos["symbol"]: int(pos["qty"])
             for pos in account.get("positions", [])
             if int(pos.get("qty", 0)) > 0
         }
-        # Forget stop peaks for names we no longer hold.
-        self.peak_close = {
-            symbol: peak
-            for symbol, peak in self.peak_close.items()
-            if symbol in self.positions
-        }
+        # Stop peaks only matter for names still held.
+        self.stop_peaks = {s: p for s, p in self.stop_peaks.items()
+                           if s in self.holdings}
 
-    def position_value(self, symbol):
-        """Current holding valued in quote units at the last close."""
-        qty = self.positions.get(symbol, 0)
+    def holding_value(self, symbol):
+        """Value of the current holding in quote units at the last close."""
+        qty = self.holdings.get(symbol, 0)
         history = self.closes.get(symbol)
         if qty <= 0 or not history:
             return 0
         meta = self.symbols[symbol]
-        scale = int(meta["qty_scale"]) + int(meta["price_scale"])
-        return qty * history[-1] * 10 ** self.quote_scale // 10 ** scale
+        exponent = int(meta["qty_scale"]) + int(meta["price_scale"])
+        return qty * history[-1] * 10 ** self.quote_scale // 10 ** exponent
 
-    # -- signals -----------------------------------------------------
+    # -- signals --------------------------------------------------------
 
     @staticmethod
-    def _return_over(closes, hours):
+    def _change_over(closes, hours):
         base = closes[max(0, len(closes) - 1 - hours)]
         return closes[-1] / base - 1.0 if base else 0.0
 
     def score(self, symbol):
         closes = self.closes[symbol]
         if len(closes) < 7:
-            # Need a full 6h lookback before momentum means anything;
-            # earlier bars would compare against the first print.
+            # Momentum needs a full 6h lookback; earlier bars would
+            # compare against the very first print instead.
             return None
+        # 37 closes span the last 36 hourly intervals, current bar included.
         high_36h = max(closes[-37:])
         washout = 1.0 - closes[-1] / high_36h if high_36h else 0.0
-        return (
-            0.5 * self._return_over(closes, 6)
-            + 0.3 * self._return_over(closes, 24)
-            + 0.6 * washout
-        )
+        return (0.5 * self._change_over(closes, 6)
+                + 0.3 * self._change_over(closes, 24)
+                + 0.6 * washout)
 
     def volatility(self, symbol):
         closes = self.closes[symbol][-25:]
-        log_returns = [
-            math.log(closes[i] / closes[i - 1])
-            for i in range(1, len(closes))
-            if closes[i - 1]
-        ]
-        if len(log_returns) < 2:
+        returns = [math.log(closes[i] / closes[i - 1])
+                   for i in range(1, len(closes)) if closes[i - 1]]
+        if len(returns) < 2:
             return 0.01
-        mean = sum(log_returns) / len(log_returns)
-        variance = sum((r - mean) ** 2 for r in log_returns) / len(log_returns)
+        mean = sum(returns) / len(returns)
+        variance = sum((r - mean) ** 2 for r in returns) / len(returns)
         return max(math.sqrt(variance), 0.002)
 
     def breadth(self):
-        """Fraction of the universe above its close from 12h ago."""
-        seen = above = 0
+        """Share of the universe closing above its close 12h ago."""
+        counted = above = 0
         for closes in self.closes.values():
             if len(closes) >= 2:
-                seen += 1
+                counted += 1
                 if closes[-1] > closes[max(0, len(closes) - 13)]:
                     above += 1
-        return above / seen if seen else 0.0
+        return above / counted if counted else 0.0
 
-    # -- order construction ------------------------------------------
+    # -- orders ---------------------------------------------------------
 
-    def _make_order(self, side, symbol, amount_field, amount):
-        self.order_counter += 1
+    def _order(self, side, symbol, field, amount):
+        self._next_client_id += 1
         self.orders_sent += 1
-        return {
-            "side": side,
-            "client_id": "o%d" % self.order_counter,
-            "symbol": symbol,
-            amount_field: str(int(amount)),
-            "max_slippage_bps": SLIPPAGE_BPS,
-        }
+        return {"side": side,
+                "client_id": "o%d" % self._next_client_id,
+                "symbol": symbol,
+                field: str(int(amount)),
+                "max_slippage_bps": SLIPPAGE_BPS}
 
-    def _trailing_stop_orders(self):
+    def _stop_orders(self):
         orders = []
-        for symbol in sorted(self.positions):
+        for symbol in sorted(self.holdings):
             history = self.closes.get(symbol)
             if not history:
                 continue
-            peak = max(self.peak_close.get(symbol, history[-1]), history[-1])
-            self.peak_close[symbol] = peak
-            if history[-1] < peak * (1.0 - TRAIL_STOP):
-                orders.append(
-                    self._make_order("sell", symbol, "qty",
-                                     self.positions[symbol])
-                )
-                self.peak_close[symbol] = history[-1]
+            peak = max(self.stop_peaks.get(symbol, history[-1]), history[-1])
+            self.stop_peaks[symbol] = peak
+            if history[-1] < peak * (1.0 - TRAIL_DISTANCE):
+                orders.append(self._order("sell", symbol, "qty",
+                                          self.holdings[symbol]))
+                self.stop_peaks[symbol] = history[-1]
         return orders
 
-    def _target_values(self, tradable_bar):
+    def _targets(self, tradable_bar):
         ranked = []
         for symbol in sorted(self.symbols):
             value = self.score(symbol)
@@ -180,62 +175,60 @@ class PolarNight:
             return {}
         ranked.sort(key=lambda item: (-item[0], item[1]))
 
-        picked = [s for value, s in ranked if value > SCORE_GATE][:TOP_K]
-        if not picked and self.orders_sent < 8 and tradable_bar >= 48:
-            # Gate kept us out too long: take the best available names
-            # so the minimum-trade guardrail is still satisfied.
-            picked = [s for _, s in ranked[:TOP_K]]
+        picked = [s for value, s in ranked if value > SCORE_THRESHOLD][:MAX_NAMES]
+        if (not picked and self.orders_sent < GATE_DROP_ORDERS
+                and tradable_bar >= GATE_DROP_BAR):
+            # The gate starved trading; take the best names available
+            # so the minimum-trade guardrail is satisfied anyway.
+            picked = [s for _, s in ranked[:MAX_NAMES]]
         if not picked:
             return {}
 
-        gross = GROSS_STRONG if self.breadth() >= 0.5 else GROSS_WEAK
+        gross = EXPOSURE_STRONG if self.breadth() >= BREADTH_CUTOFF else EXPOSURE_WEAK
         inverse_vol = {s: 1.0 / self.volatility(s) for s in picked}
-        floor = min(inverse_vol.values())
-        # Cap the calmest name at twice the wildest name's weight.
-        inverse_vol = {s: min(v, 2.0 * floor) for s, v in inverse_vol.items()}
+        lightest = min(inverse_vol.values())
+        # No name may outweigh the wildest name by more than 2:1.
+        inverse_vol = {s: min(v, 2.0 * lightest) for s, v in inverse_vol.items()}
         total = sum(inverse_vol.values())
-        return {
-            symbol: int(min(MAX_WEIGHT, gross * weight / total) * self.equity)
-            for symbol, weight in inverse_vol.items()
-        }
+        return {symbol: int(min(NAME_CAP, gross * weight / total) * self.equity)
+                for symbol, weight in inverse_vol.items()}
 
     def decide(self, seq):
-        if seq < self.warmup:
+        if seq < self.warmup_bars:
             return []
-        stop_orders = self._trailing_stop_orders()
-        if stop_orders:
-            return stop_orders[:MAX_ORDERS_PER_REPLY]
+        stops = self._stop_orders()
+        if stops:
+            return stops[:ORDERS_PER_REPLY_CAP]
 
-        tradable_bar = seq - self.warmup
-        if tradable_bar % REBALANCE_EVERY != 0 or self.equity <= 0:
+        tradable_bar = seq - self.warmup_bars
+        if tradable_bar % REBALANCE_PERIOD != 0 or self.equity <= 0:
             return []
 
-        targets = self._target_values(tradable_bar)
+        targets = self._targets(tradable_bar)
         min_order = int(MIN_ORDER_USDC * 10 ** self.quote_scale)
-        sells, buys = [], []
+        orders, buy_wishlist = [], []
         for symbol in sorted(self.symbols):
-            current = self.position_value(symbol)
+            current = self.holding_value(symbol)
             target = targets.get(symbol, 0)
-            held_qty = self.positions.get(symbol, 0)
-            if held_qty > 0 and target < current * 0.7 and current > min_order:
+            held = self.holdings.get(symbol, 0)
+            if held > 0 and target < current * 0.7 and current > min_order:
                 fraction = min(1.0, (current - target) / current)
-                qty = int(held_qty * fraction)
+                qty = int(held * fraction)
                 if qty > 0:
-                    sells.append(self._make_order("sell", symbol, "qty", qty))
+                    orders.append(self._order("sell", symbol, "qty", qty))
             elif target > current * 1.3 + min_order:
-                buys.append((symbol, target - current))
+                buy_wishlist.append((symbol, target - current))
 
-        # Sell proceeds cannot fund buys in the same reply.
+        # Same-reply sell proceeds are not spendable yet.
         budget = int(self.cash * 0.98)
-        for symbol, amount in buys:
+        for symbol, amount in buy_wishlist:
             amount = min(amount, budget)
             if amount < min_order:
                 continue
-            sells.append(
-                self._make_order("buy", symbol, "notional_quote_units", amount)
-            )
+            orders.append(self._order("buy", symbol,
+                                      "notional_quote_units", amount))
             budget -= amount
-        return sells[:MAX_ORDERS_PER_REPLY]
+        return orders[:ORDERS_PER_REPLY_CAP]
 
 
 def main():
@@ -252,14 +245,11 @@ def main():
             continue
         kind = message.get("type")
         if kind == "hello":
-            bot = PolarNight(message)
+            bot = RotationBot(message)
         elif kind == "batch" and bot is not None:
-            bot.ingest(message)
-            reply = {
-                "type": "reply",
-                "seq": message["seq"],
-                "orders": bot.decide(int(message["seq"])),
-            }
+            bot.absorb(message)
+            reply = {"type": "reply", "seq": message["seq"],
+                     "orders": bot.decide(int(message["seq"]))}
             sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
             sys.stdout.flush()
         elif kind == "done":
